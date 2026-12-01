@@ -1,0 +1,33 @@
+name: Observed rain (MRMS)
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: mrms
+  cancel-in-progress: false
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install pygrib numpy requests
+      - name: Fetch previous data
+        run: curl -sf "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/data/observed.json" -o observed_prev.json || echo '{}' > observed_prev.json
+      - name: Update observed rain
+        run: python mrms_update.py observed_prev.json observed.json
+      - name: Publish to the data branch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python -c "import json,sys; a=json.load(open('observed.json')); b=json.load(open('observed_prev.json')); a.pop('updated',None); b.pop('updated',None); sys.exit(0 if a!=b else 1)" || { echo "no new data"; exit 0; }
+          mkdir out && cp observed.json out/ && cd out
+          git init -q -b data && git add observed.json
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -qm "Observed rain update $(date -u +%Y-%m-%dT%H:%MZ)"
+          git push -qf "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" data
