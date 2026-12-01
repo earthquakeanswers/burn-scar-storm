@@ -96,11 +96,13 @@ canvas.chart{z-index:2;position:absolute;left:12px;bottom:12px;width:min(540px,c
  <h3>VIEW</h3>
  <div class="vb" id="views"></div>
  <h3>CHANNEL COLOURS</h3>
- <label><input type="radio" name="mode" value="fc" checked>Debris-flow chance with forecast rain</label>
+ <label><input type="radio" name="mode" value="fc" checked>Debris-flow chance with observed + forecast rain</label>
  <label><input type="radio" name="mode" value="ds">USGS design storm (likelihood)</label>
  <div id="dsbox" style="display:none"><div class="row"><span>15-min rain intensity</span><span id="dsval">24 mm/h</span></div><input id="ds" type="range" min="0" max="6" step="1" value="2"></div>
  <h3>LAYERS</h3>
- <label><input type="checkbox" id="L_rain" checked>Forecast rain (HRRR)</label>
+ <label><input type="checkbox" id="L_obs" checked>Observed rain for past hours (NOAA MRMS radar + gauges)</label>
+ <div class="row" id="obsst" style="margin:-2px 0 4px 24px">checking for observed rain…</div>
+ <label><input type="checkbox" id="L_rain" checked>Rain on the map (observed, then HRRR forecast)</label>
  <label><input type="checkbox" id="L_sev">Soil burn severity (BAER) <span class="sw" style="background:#dc1e1e"></span></label>
  <label><input type="checkbox" id="L_seg" checked>USGS-modelled channels</label>
  <label><input type="checkbox" id="L_net" checked>Downslope drainage paths <span class="sw" style="background:#59c8ff"></span></label>
@@ -1562,7 +1564,8 @@ const G = {"hours":["Mon 11 am","Mon 12 pm","Mon 1 pm","Mon 2 pm","Mon 3 pm","Mo
 const $ = id => document.getElementById(id);
 $('logo').src = G.logo;
 const NH = G.hours.length;
-let T = 18, VE = 1.5, playing = false, last = 0, MODE = 'fc', DS = 2;
+let T = 18, VE = 1.5, playing = false, last = 0, MODE = 'fc', DS = 2, OBS = null, USEOBS = true;
+const OBS_URL = new URLSearchParams(location.search).get('obs') || 'https://raw.githubusercontent.com/earthquakeanswers/burn-scar-storm/data/observed.json';
 const IN = mm => (mm / 25.4);
 const fmtIn = mm => IN(mm).toFixed(2) + ' in';
 const DSI = [16, 20, 24, 28, 32, 36, 40];
@@ -1579,12 +1582,12 @@ function Pane(D){
   el.innerHTML = `<canvas class="gl"></canvas>
    <div class="phead"><div class="eb">${D.hdr.eb}</div><h2>${D.hdr.h1}</h2><div class="sub">${D.hdr.sub}</div>
     <div class="keys">
-     <div class="key kfc">CHANCE OF A DEBRIS FLOW THIS HOUR<br><i style="background:#38a800"></i>0–20 <i style="background:#ffeb00"></i>20–40 <i style="background:#ff8c00"></i>40–60 <i style="background:#ed140f"></i>60–80 <i style="background:#8c0052"></i>80–100%<small>USGS model (Staley et al. 2017) fed the hour's HRRR rain; % tags = basin outlets</small></div>
+     <div class="key kfc">CHANCE OF A DEBRIS FLOW THIS HOUR<br><i style="background:#38a800"></i>0–20 <i style="background:#ffeb00"></i>20–40 <i style="background:#ff8c00"></i>40–60 <i style="background:#ed140f"></i>60–80 <i style="background:#8c0052"></i>80–100%<small>USGS model (Staley et al. 2017) fed the hour's rain (observed, else HRRR forecast); % tags = basin outlets</small></div>
      <div class="key kds" style="display:none">USGS LIKELIHOOD AT <span class="dsv">24</span> mm/h (15-min)<br><i style="background:#38a800"></i>0–20 <i style="background:#ffeb00"></i>20–40 <i style="background:#ff8c00"></i>40–60 <i style="background:#ed140f"></i>60–80 <i style="background:#8c0052"></i>80–100%<small>USGS PWFDF assessment, conditions right after the fire</small></div>
      <div class="key" style="color:#9fdcff"><i style="background:#59c8ff"></i>DOWNSLOPE DRAINAGE PATH<small>steepest-descent path on 1 m lidar, first 5 km; not a runout model</small></div>
     </div>
-    <div class="clock"><b>--</b><span>forecast hour (PST)</span></div></div>
-   <div class="card"><div class="hd"><b>FORECAST RAIN OVER THIS MAP</b><span>${G.run}</span></div><div class="rows">
+    <div class="clock"><b>--</b><span class="ck">forecast hour (PST)</span></div></div>
+   <div class="card"><div class="hd"><b class="cdh">FORECAST RAIN OVER THIS MAP</b><span class="cds">${G.run}</span></div><div class="rows">
      <div>rate, average<b class="r1">-</b></div><div>rate, wettest cell<b class="r2">-</b></div><div>storm total so far<b class="r3">-</b></div><div>channels ≥ 50% chance<b class="r4">-</b></div></div></div>
    <canvas class="chart"></canvas><div class="tip"></div>`;
   const q = s => el.querySelector(s);
@@ -1730,6 +1733,19 @@ function Pane(D){
   const fit = o => { const r = o.I60_75 / o.I60, B = -LN3 / (r - 1); o.B = B; o.K = -B / o.I60; };
   D.segs.forEach(fit); D.bas.forEach(fit);
   const pFc = (o, R) => 1 / (1 + Math.exp(-(o.B + o.K * R)));
+  // 15-min version: same M1 inversion, anchored on the channel's 15-min 50% (and 75%, where given) rates
+  const fit15 = o => { const r = o.I15_75 ? o.I15_75 / o.I15 : o.I60_75 / o.I60, B = -LN3 / (r - 1); o.B15 = B; o.K15 = -B / o.I15; };
+  D.segs.forEach(fit15); D.bas.forEach(fit15);
+  const p15 = (o, R) => 1 / (1 + Math.exp(-(o.B15 + o.K15 * R)));
+  // ---- observed rain (MRMS): replaces the HRRR hours it covers ----
+  const RGf = RG.slice(), stF = {mean: st.mean.slice(), max: st.max.slice()}, PK = new Array(NH).fill(null), OQ = new Array(NH).fill(null);
+  function setObs(obs){ RG.set(RGf); st.mean = stF.mean.slice(); st.max = stF.max.slice(); PK.fill(null); OQ.fill(null);
+    if (obs && USEOBS) for (const h of obs.hours) { const o = h[D.k]; if (!o || h.i >= NH) continue;
+      RG.set(dec(o.g, Uint8Array), h.i * RN * RN); st.mean[h.i] = o.mean; st.max[h.i] = o.max; PK[h.i] = dec(o.p, Uint8Array); OQ[h.i] = h.q; }
+    lastH = -1; }
+  const peakAt = (x, y, hi) => { const g = PK[hi]; if (!g) return 0;
+    const gx = Math.min(RN - 1, Math.max(0, Math.round(x / EX * (RN - 1)))), gy = Math.min(RN - 1, Math.max(0, Math.round(y / EY * (RN - 1)))); return g[gy * RN + gx] / 2; };
+  const pAt = (o, x, y, R, hi) => OQ[hi] ? Math.max(pFc(o, R), p15(o, peakAt(x, y, hi))) : pFc(o, R);
   const pcol = p => PCOL[Math.min(4, Math.floor(p * 5))];
   const css = c => `rgb(${c.map(v => Math.round(v * 255)).join(',')})`;
   // label the largest basins (spread out), plus every basin when zoomed in via the tooltip
@@ -1754,18 +1770,20 @@ function Pane(D){
     chart.width = w * dpr; chart.height = h * dpr; const x = chart.getContext('2d'); x.scale(dpr, dpr); x.clearRect(0, 0, w, h);
     const L = 40, Rr = 10, Tp = 22, B = 22, pw = w - L - Rr, ph = h - Tp - B, ymax = 42;
     const X = i => L + pw * (i + 0.5) / NH, Y = v => Tp + ph * (1 - Math.min(v, ymax) / ymax);
-    x.font = '600 10px IBM Plex Mono'; x.fillStyle = '#f4efe6'; x.fillText(w < 420 ? 'HOURLY RAIN (HRRR)' : 'HOURLY RAIN (HRRR) OVER THE MAP', L, 13);
+    x.font = '600 10px IBM Plex Mono'; x.fillStyle = '#f4efe6'; const nob = OQ.filter(Boolean).length; x.fillText(nob ? 'HOURLY RAIN OVER THE MAP' : (w < 420 ? 'HOURLY RAIN (HRRR)' : 'HOURLY RAIN (HRRR) OVER THE MAP'), L, 13);
     x.strokeStyle = 'rgba(170,182,196,.25)'; x.fillStyle = '#aab6c4'; x.font = '9px IBM Plex Mono';
     for (const v of [0, 0.5, 1, 1.5]) { const yy = Y(v * 25.4); x.beginPath(); x.moveTo(L, yy); x.lineTo(L + pw, yy); x.stroke(); x.fillText(v.toFixed(1) + '"/h', 2, yy + 3); }
     const bw = pw / NH * 0.8;
-    for (let i = 0; i < NH; i++) { x.fillStyle = 'rgba(89,200,255,.28)'; x.fillRect(X(i) - bw / 2, Y(st.max[i]), bw, Y(0) - Y(st.max[i]));
-      x.fillStyle = '#3d8fd8'; x.fillRect(X(i) - bw / 2, Y(st.mean[i]), bw, Y(0) - Y(st.mean[i])); }
+    for (let i = 0; i < NH; i++) { x.fillStyle = OQ[i] ? 'rgba(126,224,160,.32)' : 'rgba(89,200,255,.28)'; x.fillRect(X(i) - bw / 2, Y(st.max[i]), bw, Y(0) - Y(st.max[i]));
+      x.fillStyle = OQ[i] ? '#46c97a' : '#3d8fd8'; x.fillRect(X(i) - bw / 2, Y(st.mean[i]), bw, Y(0) - Y(st.mean[i])); }
+    if (nob) { const li = OQ.lastIndexOf(OQ.filter(Boolean).pop()), xn = L + pw * (li + 1) / NH; x.strokeStyle = '#46c97a'; x.lineWidth = 1; x.setLineDash([2, 3]); x.beginPath(); x.moveTo(xn, Tp); x.lineTo(xn, Tp + ph); x.stroke(); x.setLineDash([]); x.fillStyle = '#46c97a'; x.fillText('now', xn + 3, Tp + 9); }
     x.fillStyle = 'rgba(238,123,62,.14)'; x.fillRect(L, Y(1.5 * 25.4), pw, Y(0.75 * 25.4) - Y(1.5 * 25.4)); x.fillStyle = '#ee7b3e'; x.fillText('NWS Flood Watch: 0.75–1.50"/h likely', L + pw - 230, Y(1.5 * 25.4) + 11);
     x.setLineDash([5, 4]); x.strokeStyle = '#ff5a45'; x.lineWidth = 1.5; x.beginPath(); x.moveTo(L, Y(st.i60)); x.lineTo(L + pw, Y(st.i60)); x.stroke(); x.setLineDash([]);
     x.fillStyle = '#ff5a45'; x.fillText(`typical USGS 60-min threshold ${IN(st.i60).toFixed(2)}"/h`, L + 4, Y(st.i60) - 4);
     x.fillStyle = '#aab6c4'; for (let i = 0; i < NH; i += (w < 480 ? 12 : 6)) x.fillText(G.hours[i].replace(' ', ' '), X(i) - 12, h - 7);
     const cxp = L + pw * (T + 0.5) / NH; x.strokeStyle = '#ee7b3e'; x.lineWidth = 2; x.beginPath(); x.moveTo(cxp, Tp - 4); x.lineTo(cxp, Tp + ph); x.stroke();
-    x.fillStyle = '#3d8fd8'; x.fillRect(w - 170, 6, 8, 8); x.fillStyle = '#aab6c4'; x.fillText('average', w - 158, 13); x.fillStyle = 'rgba(89,200,255,.5)'; x.fillRect(w - 100, 6, 8, 8); x.fillStyle = '#aab6c4'; x.fillText('wettest cell', w - 88, 13);
+    if (nob && w >= 480) { x.fillStyle = '#46c97a'; x.fillRect(w - 250, 6, 8, 8); x.fillStyle = '#aab6c4'; x.fillText('observed', w - 238, 13); }
+    x.fillStyle = '#3d8fd8'; x.fillRect(w - 170, 6, 8, 8); x.fillStyle = '#aab6c4'; x.fillText(nob ? 'forecast' : 'average', w - 158, 13); x.fillStyle = 'rgba(89,200,255,.5)'; x.fillRect(w - 100, 6, 8, 8); x.fillStyle = '#aab6c4'; x.fillText('wettest cell', w - 88, 13);
   }
 
   let lastH = -1, lastProbs = null;
@@ -1777,9 +1795,9 @@ function Pane(D){
     let over = 0; const nS = D.segs.length, rates = new Float32Array(nS);
     // HRRR per-segment rate: use the rain grid at the segment's first vertex (same field as drawn)
     const probs = new Float32Array(nS);
-    D.segs.forEach((s, n) => { rates[n] = rainAt(s.c[0][0], s.c[0][1], T); probs[n] = MODE === 'fc' ? pFc(s, rates[n]) : s.P[DS]; if (probs[n] >= 0.5) over++; });
+    D.segs.forEach((s, n) => { rates[n] = rainAt(s.c[0][0], s.c[0][1], T); probs[n] = MODE === 'fc' ? pAt(s, s.c[0][0], s.c[0][1], rates[n], hi) : s.P[DS]; if (probs[n] >= 0.5) over++; });
     lastProbs = probs;
-    pills.forEach(o => { const b = o.b, p = MODE === 'fc' ? pFc(b, rainAt(b.x, b.y, T)) : b.P[DS]; o.p = p;
+    pills.forEach(o => { const b = o.b, p = MODE === 'fc' ? pAt(b, b.x, b.y, rainAt(b.x, b.y, T), hi) : b.P[DS]; o.p = p;
       o.e.innerHTML = Math.round(p * 100) + '%'; o.e.style.background = css(pcol(p)); o.e.style.color = p >= 0.6 ? '#fff' : '#000'; });
     for (let v = 0; v < segIdx.length; v++) { const n = segIdx[v], s = D.segs[n]; let c;
       c = pcol(probs[n]);
@@ -1789,6 +1807,9 @@ function Pane(D){
     NU.flow.value = Math.min(1, mean / st.i60);
     let tot = 0; for (let i = 0; i < NH && i <= T; i++) tot += st.mean[i] * Math.min(1, T - i + 1);
     clockEl.textContent = G.hours[hi];
+    q('.ck').textContent = OQ[hi] === 'PARTIAL' ? 'observed so far this hour (MRMS)' : OQ[hi] ? 'observed rain (MRMS radar + gauges)' : 'forecast hour (HRRR, PST)';
+    q('.cds').textContent = OQ[hi] ? 'NOAA MRMS radar + gauges' : G.run;
+    q('.cdh').textContent = OQ[hi] ? 'OBSERVED RAIN OVER THIS MAP' : 'FORECAST RAIN OVER THIS MAP';
     q('.r1').textContent = IN(mean).toFixed(2) + ' in/h'; q('.r2').textContent = IN(mx).toFixed(2) + ' in/h';
     q('.r3').textContent = fmtIn(tot); const pc = Math.round(over / nS * 100); q('.r4').textContent = pc + '%'; q('.r4').classList.toggle('hot', pc > 0);
     drawChart();
@@ -1822,7 +1843,7 @@ function Pane(D){
     if (!hit || !lastProbs) { tip.style.display = 'none'; return; }
     const n = segIdx[hit.index], s = D.segs[n], p = lastProbs[n], R = rainAt(s.c[0][0], s.c[0][1], T);
     tip.innerHTML = `<b>USGS CHANNEL ${s.id}</b><br><span class="big" style="color:${css(pcol(p))}">${Math.round(p * 100)}%</span> chance of a debris flow<br>` +
-      (MODE === 'fc' ? `with ${IN(R).toFixed(2)} in of rain in the hour (${G.hours[Math.floor(T)]})` : `in a ${DSI[DS]} mm/h (${IN(DSI[DS]).toFixed(2)} in/h) 15-min storm`) +
+      (MODE === 'fc' ? (OQ[Math.floor(T)] ? `with ${IN(R).toFixed(2)} in of rain observed in the hour (${G.hours[Math.floor(T)]}) and a peak 15-min rate of ${IN(peakAt(s.c[0][0], s.c[0][1], Math.floor(T))).toFixed(2)} in/h` : `with ${IN(R).toFixed(2)} in of rain forecast in the hour (${G.hours[Math.floor(T)]})`) : `in a ${DSI[DS]} mm/h (${IN(DSI[DS]).toFixed(2)} in/h) 15-min storm`) +
       `<br>50% chance at ${IN(s.I60).toFixed(2)} in in 1 h, or ${IN(s.I15).toFixed(2)} in/h for 15 min<br>Est. volume at the 24 mm/h storm: ${s.V[2].toLocaleString()} m³<br>Basin area ${s.A.toFixed(2)} km²`;
     tip.style.display = 'block'; tip.style.left = Math.min(r.width - 270, ev.clientX - r.left + 14) + 'px'; tip.style.top = Math.max(60, ev.clientY - r.top - 20) + 'px'; }
   canvas.addEventListener('pointermove', e => { if (e.buttons === 0) pickAt(e); });
@@ -1836,7 +1857,7 @@ function Pane(D){
     U.alpha.value = xr ? 0.5 : 1; groundM.transparent = xr; groundM.depthWrite = !xr; groundM.needsUpdate = true;
     const c = $('L_chart').checked; chart.style.display = card.style.display = c ? '' : 'none';
     el.querySelector('.kfc').style.display = MODE === 'fc' ? '' : 'none'; el.querySelector('.kds').style.display = MODE === 'ds' ? '' : 'none'; el.querySelector('.dsv').textContent = DSI[DS]; }
-  return {el, update, frame, resize, setView, applyVE, layers, cam, ctl, V};
+  return {el, update, frame, resize, setView, applyVE, layers, cam, ctl, V, setObs, OQ};
 }
 
 const panes = G.scenes.map(Pane);
@@ -1847,11 +1868,12 @@ const VL = {obl: 'Oblique', map: 'Map', down: 'Downslope', close: 'Close-up', un
 Object.entries(VL).forEach(([k, l]) => { const b = document.createElement('button'); b.textContent = l; b.onclick = () => panes.forEach(p => p.setView(k)); $('views').appendChild(b); });
 const st0 = G.scenes[0].stats, st1 = G.scenes[1].stats;
 $('about').innerHTML = `<b>What this shows.</b> The two January 2025 burn scars on real 1 m lidar terrain, with the forecast for the 1–2 Dec 2026 storm. Channels inside each scar are the ones the USGS modelled for debris flows. Each channel is coloured by its chance of producing a debris flow this hour: the USGS likelihood model (Staley et al. 2017, M1, inverted to the 60-minute rates published in each assessment) fed the HRRR rain for that hour. The % tags show the same number at the outlets of the largest basins. Hover or tap a channel for its numbers. The second colour mode shows the USGS design-storm likelihoods exactly as published. The blue paths follow the steepest way downhill out of each modelled basin, toward homes, roads and the coast.<br><br>
+<b>Observed rain.</b> Hours that have already happened use NOAA MRMS (Multi-Radar Multi-Sensor) rain: the 1-hour gauge-corrected estimate (Pass 2, or Pass 1 while Pass 2 is pending) and the 15-minute radar estimate, scaled by the same gauge correction. A channel's chance in an observed hour is the higher of its 1-hour and its 15-minute USGS likelihoods, so short bursts count. MRMS is checked every 15 minutes; the current hour is marked 'observed so far'. Radar can miss or misjudge rain in steep terrain, so treat it as an estimate. Later hours use the HRRR forecast.<br><br>
 <b>Important limits.</b> This is an educational estimate, not a forecast product and not a warning. The USGS assessment describes conditions right after the fires (assessed May 2025). Nearly two years of regrowth since then probably lowers the real likelihood. HRRR is one model run on a 3 km grid; short 15-minute bursts can be heavier than the hourly numbers, and the rain can shift. Debris basins and flood-control channels are designed to catch and carry much of this flow. The blue paths are not a runout or flood model.<br><br>
 <b>Storm totals (HRRR, 48 h).</b> Palisades map average ${IN(st0.total_mean).toFixed(1)} in, wettest cell ${IN(st0.total_max).toFixed(1)} in. Eaton map average ${IN(st1.total_mean).toFixed(1)} in, wettest cell ${IN(st1.total_max).toFixed(1)} in. NWS Los Angeles Flood Watch (issued Mon 30 Nov, 11:29 am, for 1 am–10 pm Tue): rain rates of 0.75–1.50 in per hour likely, locally 1.50–2.00 in per hour near thunderstorms and coastal slopes, and a high risk of debris flows in recent burn areas. Forecast discussion (Mon 9:18 am): 4–8 in in the foothills and mountains, 2–4 in on the coast and valleys. HRRR totals here run on the high side of that.<br><br>
 <b>Data.</b> Terrain: USGS 3DEP 1 m lidar, CA 2025 Los Angeles Post-Wildfire (gaps filled with CA Los Angeles B23 1 m). Imagery: Copernicus Sentinel-2 L2A true colour, 8 Nov 2026 (10 m), shaded with the lidar. Hazard: USGS PWFDF assessments, Palisades and Eaton v1.0 (King and others, 2025, doi:10.5066/P14EWYME; Staley et al. 2017 M1 model; Gartner et al. 2014 volumes). Burn severity: BAER/WERT soil burn severity in the USGS inputs. Debris basins: LA County Public Works (via USGS inputs). Rain: NOAA HRRR hourly precipitation (AWS Open Data), updated 9:30 am PST Tue 1 Dec 2026: hours already past use the 1-hour forecast from the run started an hour earlier; later hours use the 16Z (8 am PST) 1 Dec run, then the 12Z run. Paths: D8 steepest descent on the 10 m lidar mosaic (pysheds). Faults: SCEC Community Fault Model 7.0 preferred 3D surfaces (SCEC, 2025; github.com/SCECcode/cfm_web), clipped to each block and to 12 km depth, shown at the same vertical scale as the terrain; red lines on the ground mark where each fault reaches the surface, and blind faults (which do not reach the surface) are paler. The faults are geologic context only: debris flows are driven by rain on burned slopes, not by the faults.<br><br>
 Eaton is the January 2025 fire above Altadena in the San Gabriel Mountains.`;
-$('src').innerHTML = 'Terrain: USGS 3DEP 1 m lidar (2025 post-fire). Imagery: Copernicus Sentinel-2, 8 Nov 2026. Debris-flow hazard: USGS PWFDF assessments (2025), doi:10.5066/P14EWYME. Rain: NOAA HRRR, updated 8 am PST Tue 1 Dec 2026. Burn severity: BAER/WERT. Faults: SCEC CFM 7.0. Not an official warning: follow NWS Los Angeles and LA County.';
+$('src').innerHTML = 'Terrain: USGS 3DEP 1 m lidar (2025 post-fire). Imagery: Copernicus Sentinel-2, 8 Nov 2026. Debris-flow hazard: USGS PWFDF assessments (2025), doi:10.5066/P14EWYME. Rain: observed, NOAA MRMS radar + gauges (updated every 15 min); forecast, NOAA HRRR, updated 8 am PST Tue 1 Dec 2026. Burn severity: BAER/WERT. Faults: SCEC CFM 7.0. Not an official warning: follow NWS Los Angeles and LA County.';
 
 function updateAll(){ $('tval').textContent = G.hours[Math.floor(T)]; $('t').value = T; panes.forEach(p => p.update()); }
 function layersAll(){ MODE = document.querySelector('input[name=mode]:checked').value; DS = +$('ds').value; $('dsval').textContent = DSI[DS] + ' mm/h';
@@ -1869,6 +1891,16 @@ if (qs.get('view')) panes.forEach(p => p.setView(qs.get('view')));
 if (qs.get('panel')) $('panel').classList.add('open');
 window.addEventListener('resize', () => panes.forEach(p => p.resize()));
 layersAll();
+function applyObs(){ USEOBS = $('L_obs').checked; panes.forEach(p => p.setObs(OBS)); updateAll(); }
+$('L_obs').onchange = applyObs;
+let firstObs = true;
+function loadObs(){ fetch(OBS_URL + (OBS_URL.includes('?') ? '&' : '?') + 'v=' + Date.now()).then(r => r.ok ? r.json() : Promise.reject(r.status)).then(o => {
+    OBS = o; const n = o.hours.length, l = o.latest15 ? new Date(o.latest15) : null;
+    $('obsst').textContent = n ? `${n} hours loaded; latest 15-min radar ${l ? l.toLocaleString('en-US', {timeZone: 'America/Los_Angeles', weekday: 'short', hour: 'numeric', minute: '2-digit'}) : ''} PST` : 'no observed hours yet';
+    panes.forEach(p => p.setObs(OBS));
+    if (firstObs && n && !qs.get('t')) T = Math.min(NH - 1, o.hours[n - 1].i);
+    firstObs = false; updateAll(); }).catch(() => { $('obsst').textContent = 'observed rain not available; showing the forecast only'; }); }
+loadObs(); setInterval(loadObs, 10 * 60 * 1000);
 let t0 = performance.now();
 function loop(now){ const dt = Math.min(0.1, (now - last) / 1000); last = now;
   if (playing) { T += dt * 1.2; if (T >= NH - 1) { T = NH - 1; playing = false; $('play').textContent = '▶ Play'; $('play').classList.remove('on'); } updateAll(); }
